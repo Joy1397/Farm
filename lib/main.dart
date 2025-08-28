@@ -44,6 +44,8 @@ class MyApp extends StatelessWidget {
 
   Widget build(BuildContext context) {
 
+    
+
     return Provider<FarmRepository>(
 
       create: (_) => FarmRepository(isar),
