@@ -8,6 +8,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:geolocator/geolocator.dart';
 import 'package:geocoding/geocoding.dart';
 import 'package:share_plus/share_plus.dart';
+import 'package:async/async.dart';
 
 part 'main.g.dart';
 
@@ -83,6 +84,21 @@ class HomeScreen extends StatefulWidget {
 }
 
 class _HomeScreenState extends State<HomeScreen> {
+  @override
+  void initState() {
+    super.initState();
+    _loadPropertyAndPoints();
+  }
+
+  Future<void> _loadPropertyAndPoints() async {
+    // Load the first property (if any)
+    final prop = await widget.isar.farmPropertys.where().findFirst();
+    setState(() {
+      property = prop;
+    });
+    await _reloadPoints();
+  }
+
   int selectedIndex = 0; // 0 map, 1 diary, 2 list
   FarmProperty? property;
   List<FarmPoint> _points = [];
@@ -705,6 +721,27 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  int? _highlightedPointId;
+  CancelableOperation? _blinkToken;
+  Future<void> _blinkPoint(int pointId) async {
+    _blinkToken?.cancel();
+    _blinkToken = CancelableOperation.fromFuture(
+      Future.delayed(const Duration(minutes: 1)),
+      onCancel: () {
+        setState(() {
+          _highlightedPointId = null;
+        });
+      },
+    );
+    setState(() {
+      _highlightedPointId = pointId;
+    });
+    await _blinkToken?.value;
+    setState(() {
+      _highlightedPointId = null;
+    });
+  }
+
   /// ============ BUILD ============
 
   @override
@@ -898,11 +935,8 @@ class _HomeScreenState extends State<HomeScreen> {
             child: Text('No points yet. Use + to add GPS point.'),
           );
         }
-
         final toPx = llFitter(size);
         final ptsPx = _points.map((p) => toPx(p.lat, p.lon)).toList();
-
-        // Add gesture detection for rotation
         return Stack(
           children: [
             Positioned.fill(
@@ -928,6 +962,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       mapScale,
                       mapRotationRad,
                       size,
+                      _highlightedPointId, // <-- highlight argument
                     ),
                   ),
                 ),
@@ -945,28 +980,128 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   Widget _listView() {
-    return FutureBuilder<List<FarmPoint>>(
-      future: widget.isar.farmPoints.where().findAll(),
-      builder: (ctx, snap) {
-        if (snap.connectionState != ConnectionState.done) {
-          return const Center(child: CircularProgressIndicator());
-        }
-        final pts = snap.data ?? [];
-        if (pts.isEmpty)
-          return const Center(child: Text('No points saved yet'));
-        return ListView.separated(
-          itemCount: pts.length,
-          separatorBuilder: (_, __) => const Divider(height: 1),
-          itemBuilder: (_, i) {
-            final p = pts[i];
-            return ListTile(
-              leading: const Icon(Icons.place_outlined),
-              title: Text(p.label ?? p.type),
-              subtitle: Text(
-                '${p.type} • (${p.lat.toStringAsFixed(6)}, ${p.lon.toStringAsFixed(6)})',
+    String selectedGroup = 'border';
+    final groups = ['border', 'landmark'];
+    return StatefulBuilder(
+      builder: (ctx, setD) {
+        return Column(
+          children: [
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+              child: Row(
+                children: [
+                  const Text('Group:'),
+                  const SizedBox(width: 8),
+                  DropdownButton<String>(
+                    value: selectedGroup,
+                    items: groups
+                        .map(
+                          (g) => DropdownMenuItem(
+                            value: g,
+                            child: Text(g[0].toUpperCase() + g.substring(1)),
+                          ),
+                        )
+                        .toList(),
+                    onChanged: (v) {
+                      if (v != null) setD(() => selectedGroup = v);
+                    },
+                  ),
+                ],
               ),
-            );
-          },
+            ),
+            Expanded(
+              child: FutureBuilder<List<FarmPoint>>(
+                future: widget.isar.farmPoints.where().findAll(),
+                builder: (ctx, snap) {
+                  if (snap.connectionState != ConnectionState.done) {
+                    return const Center(child: CircularProgressIndicator());
+                  }
+                  final pts = (snap.data ?? [])
+                      .where((p) => p.type == selectedGroup)
+                      .toList();
+                  if (pts.isEmpty)
+                    return const Center(child: Text('No points saved yet'));
+                  return ListView.separated(
+                    itemCount: pts.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (_, i) {
+                      final p = pts[i];
+                      return ListTile(
+                        leading: const Icon(Icons.place_outlined),
+                        title: Text(p.label ?? p.type),
+                        subtitle: Text(
+                          '${p.type} • (${p.lat.toStringAsFixed(6)}, ${p.lon.toStringAsFixed(6)})',
+                        ),
+                        trailing: PopupMenuButton<String>(
+                          onSelected: (v) async {
+                            if (v == 'show') {
+                              setState(
+                                () => selectedIndex = 0,
+                              ); // Switch to map tab
+                              await _blinkPoint(p.id); // Highlight the point
+                            } else if (v == 'delete') {
+                              await widget.isar.writeTxn(() async {
+                                await widget.isar.farmPoints.delete(p.id);
+                              });
+                              setState(() {});
+                            } else if (v == 'rename') {
+                              final ctrl = TextEditingController(
+                                text: p.label ?? '',
+                              );
+                              final res = await showDialog<String>(
+                                context: context,
+                                builder: (ctx) => AlertDialog(
+                                  title: const Text('Rename point'),
+                                  content: TextField(
+                                    controller: ctrl,
+                                    decoration: const InputDecoration(
+                                      labelText: 'New label',
+                                    ),
+                                  ),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () => Navigator.pop(ctx),
+                                      child: const Text('Cancel'),
+                                    ),
+                                    TextButton(
+                                      onPressed: () =>
+                                          Navigator.pop(ctx, ctrl.text.trim()),
+                                      child: const Text('Save'),
+                                    ),
+                                  ],
+                                ),
+                              );
+                              if (res != null && res.isNotEmpty) {
+                                await widget.isar.writeTxn(() async {
+                                  p.label = res;
+                                  await widget.isar.farmPoints.put(p);
+                                });
+                                setState(() {});
+                              }
+                            }
+                          },
+                          itemBuilder: (ctx) => const [
+                            PopupMenuItem(
+                              value: 'show',
+                              child: Text('Show on map'),
+                            ),
+                            PopupMenuItem(
+                              value: 'delete',
+                              child: Text('Delete point'),
+                            ),
+                            PopupMenuItem(
+                              value: 'rename',
+                              child: Text('Rename point'),
+                            ),
+                          ],
+                        ),
+                      );
+                    },
+                  );
+                },
+              ),
+            ),
+          ],
         );
       },
     );
@@ -981,27 +1116,28 @@ class _TransformedBorderPainter extends CustomPainter {
   final double scale;
   final double rotation;
   final Size size;
+  final int? highlightedId;
 
   _TransformedBorderPainter(
     this.pts,
     this.meta,
     this.scale,
     this.rotation,
-    this.size,
-  );
+    this.size, [
+    this.highlightedId,
+  ]);
 
   @override
   void paint(Canvas canvas, Size size) {
     final bg = Paint()..color = Colors.lightGreen.shade50;
     canvas.drawRect(Offset.zero & size, bg);
     if (pts.isEmpty) return;
-    // Center transform for map only
     canvas.save();
     canvas.translate(this.size.width / 2, this.size.height / 2);
     canvas.scale(scale);
     canvas.rotate(rotation);
     canvas.translate(-this.size.width / 2, -this.size.height / 2);
-    final path = Path()..addPolygon(pts, true); // close polygon
+    final path = Path()..addPolygon(pts, true);
     final fill = Paint()
       ..color = const Color(0xFF4CAF50).withOpacity(0.08)
       ..style = PaintingStyle.fill;
@@ -1011,14 +1147,22 @@ class _TransformedBorderPainter extends CustomPainter {
       ..style = PaintingStyle.stroke;
     canvas.drawPath(path, fill);
     canvas.drawPath(path, stroke);
-    final dot = Paint()..color = Colors.red;
     for (var i = 0; i < pts.length; i++) {
-      canvas.drawCircle(pts[i], 4, dot);
+      final isHighlighted =
+          highlightedId != null && meta[i].id == highlightedId;
+      final dot = Paint()
+        ..color = isHighlighted ? Colors.yellow : Colors.red
+        ..style = PaintingStyle.fill
+        ..strokeWidth = isHighlighted ? 8 : 4;
+      canvas.drawCircle(pts[i], isHighlighted ? 8 : 4, dot);
       final label = meta[i].label ?? meta[i].type;
       final tp = TextPainter(
         text: TextSpan(
           text: label,
-          style: const TextStyle(fontSize: 12, color: Colors.black),
+          style: TextStyle(
+            fontSize: 12,
+            color: isHighlighted ? Colors.yellow[900] : Colors.black,
+          ),
         ),
         textDirection: TextDirection.ltr,
       )..layout();
@@ -1032,7 +1176,8 @@ class _TransformedBorderPainter extends CustomPainter {
       old.pts != pts ||
       old.meta != meta ||
       old.scale != scale ||
-      old.rotation != rotation;
+      old.rotation != rotation ||
+      old.highlightedId != highlightedId;
 }
 
 class CompassRose extends StatelessWidget {
