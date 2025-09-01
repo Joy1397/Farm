@@ -9,4 +9,5 @@ class FarmPoint {
   late String type;
   String? label;
   DateTime createdAt = DateTime.now();
+  late int propertyId;
 }
